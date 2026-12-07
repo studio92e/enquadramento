@@ -191,6 +191,7 @@ function renderSel() {
       secao('Personagem',
         texto('Nome', it.nome, (v) => { it.nome = v; renderLista(); }),
         area('Quem é (entra no prompt)', it.descricao, (v) => { it.descricao = v; soltarManual(); }, 'Ex.: mulher de 30 anos, cabelo preso, casaco vermelho'),
+        blocoFotos(it),
         seletor('Biotipo', Object.entries(BIOTIPOS).map(([k, b]) => [k, b.nome]), it.biotipo, (v) => { N.reconstruir(it, { biotipo: v, altura: BIOTIPOS[v].altura }); N.selecionar(it.id, E.junta, false); N.commit(); }),
         slider('Altura', { min: 0.8, max: 2.2, passo: 0.01, valor: it.altura, un: 'm', mudar: (v) => { it.altura = v; it.ctl.setAltura(v); } }),
         el('div', { class: 'cores' }, CORES_BONECO.map((c) => el('button', { class: c.hex === it.cor ? 'ativo' : '', title: c.id, style: { background: c.hex }, onclick: () => { it.cor = c.hex; it.ctl.setCor(c.hex); renderSel(); renderLista(); N.commit(); } })))),
@@ -362,7 +363,98 @@ const AVISO_ESTATICO = 'Esta versão publicada não gera a imagem sozinha (a pon
 const modeloAtual = () => MODELOS.find((m) => m.id === E.ger.modelo) || MODELOS[0];
 function promptAtual(r = N.resumoCena()) {
   if (E.ger.manual != null) return E.ger.manual;
-  return montarPrompt(r, { texto: E.ger.texto, estilo: E.ger.estilo, modo: modeloAtual().modo, tecnico: E.ger.tecnico, legivel: E.ger.legivel !== false });
+  return montarPrompt(r, { texto: E.ger.texto, estilo: E.ger.estilo, modo: modeloAtual().modo, tecnico: E.ger.tecnico, legivel: E.ger.legivel !== false, refs: referenciasDoQuadro(r).mapa });
+}
+
+// ---------- fotos de referência dos personagens ----------
+// As fotos ficam no próprio boneco (it.refs = ids em N.ativos), então vão junto no arquivo da cena.
+// Na hora de gerar, as fotos de cada pessoa viram uma folha só, com o nome escrito em cima:
+// assim cada pedido leva no máximo o quadro e uma imagem por pessoa em quadro.
+const MAX_FOTOS = 3, MAX_PESSOAS = 3;
+const folhas = new Map(); // assinatura (nome + fotos) -> dataURL da folha
+const assinaturaFolha = (it) => (it.nome || '') + '|' + (it.refs || []).join(',');
+const carregarImg = (src) => new Promise((ok, erro) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => erro(new Error('Não consegui abrir uma das fotos.')); i.src = src; });
+async function reduzirFoto(arquivo, lado = 1024) {
+  const url = URL.createObjectURL(arquivo);
+  try {
+    const img = await carregarImg(url);
+    const k = Math.min(1, lado / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.88);
+  } finally { URL.revokeObjectURL(url); }
+}
+async function montarFolha(it) {
+  const fotos = await Promise.all(it.refs.filter((id) => N.ativos[id]).map((id) => carregarImg(N.ativos[id])));
+  if (!fotos.length) return null;
+  const faixa = 72, alto = 900, folga = 12;
+  let larguras = fotos.map((f) => Math.round(f.naturalWidth * (alto / f.naturalHeight)));
+  let total = larguras.reduce((a, b) => a + b, 0) + folga * (fotos.length + 1);
+  const k = Math.min(1, 2400 / total);
+  const h = Math.round(alto * k);
+  larguras = larguras.map((w) => Math.round(w * k)); total = Math.round(total * k);
+  const c = document.createElement('canvas');
+  c.width = Math.max(total, 480); c.height = h + faixa + folga;
+  const x = c.getContext('2d');
+  x.fillStyle = '#ffffff'; x.fillRect(0, 0, c.width, c.height);
+  x.fillStyle = '#141118'; x.fillRect(0, 0, c.width, faixa);
+  x.fillStyle = '#ffffff'; x.font = 'bold 44px Arial'; x.textBaseline = 'middle';
+  x.fillText((it.nome || 'Personagem').toUpperCase(), 24, faixa / 2);
+  let px = Math.round(folga * k);
+  fotos.forEach((f, i) => { x.drawImage(f, px, faixa, larguras[i], h); px += larguras[i] + Math.round(folga * k); });
+  return c.toDataURL('image/jpeg', 0.9);
+}
+async function prepararFolhas() {
+  for (const b of N.bonecos()) {
+    if (!b.refs || !b.refs.length) continue;
+    const a = assinaturaFolha(b);
+    if (!folhas.has(a)) { const f = await montarFolha(b); if (f) folhas.set(a, f); }
+  }
+}
+// Quem vai com folha de fotos neste enquadramento: só quem está em quadro, só nos modelos que editam a partir de imagens.
+function referenciasDoQuadro(r) {
+  const mapa = {}, imagens = [];
+  if (modeloAtual().modo !== 'edicao') return { mapa, imagens };
+  for (const p of r.personagens) {
+    if (!p.noQuadro || imagens.length >= MAX_PESSOAS) continue;
+    const it = N.item(p.id);
+    if (!it || !it.refs || !it.refs.some((id) => N.ativos[id])) continue;
+    mapa[p.id] = { n: imagens.length + 2, nome: it.nome || 'this person' };
+    imagens.push(folhas.get(assinaturaFolha(it)) || null);
+  }
+  return { mapa, imagens };
+}
+function mudouFotos() { soltarManual(); renderSel(); if (E.aba === 'ger') renderGer(); atualizarPrompt(); }
+function blocoFotos(it) {
+  const refs = (it.refs || []).filter((id) => N.ativos[id]);
+  const entrada = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true, style: { display: 'none' },
+    onchange: async (e) => {
+      const arquivos = [...e.target.files].slice(0, MAX_FOTOS - refs.length);
+      e.target.value = '';
+      try {
+        const novas = [];
+        for (const a of arquivos) novas.push(N.novoAtivo(await reduzirFoto(a)));
+        it.refs = [...refs, ...novas];
+        N.commit(); mudouFotos();
+        N.aviso(`${novas.length === 1 ? 'Foto guardada' : novas.length + ' fotos guardadas'} em ${it.nome}.`);
+      } catch (err) { N.aviso(err.message, true); }
+    } });
+  const tirar = (id) => {
+    it.refs = refs.filter((x) => x !== id);
+    if (!E.itens.some((o) => o.ativo === id || (o.refs || []).includes(id))) delete N.ativos[id];
+    N.commit(); mudouFotos();
+  };
+  const semUso = modeloAtual().modo !== 'edicao';
+  return el('div', { class: 'fotos-ref' },
+    el('span', { class: 'rot' }, 'Fotos do rosto (vão para o Magnific)'),
+    el('div', { class: 'fotos' },
+      refs.map((id) => el('span', { class: 'foto' }, el('img', { src: N.ativos[id], alt: 'Foto de ' + it.nome }),
+        el('button', { title: 'Tirar esta foto', 'aria-label': 'Tirar esta foto', onclick: () => tirar(id) }, '×'))),
+      refs.length < MAX_FOTOS ? el('button', { class: 'mais', title: 'Escolher fotos do rosto de ' + it.nome, onclick: () => entrada.click() }, '＋ Foto') : null),
+    entrada,
+    refs.length && semUso ? el('p', { class: 'nota' }, 'O Mystic não usa as fotos. Para o rosto sair igual, gere com Nano Banana ou GPT Image 2.') : null,
+    !refs.length ? el('p', { class: 'nota' }, `Até ${MAX_FOTOS} fotos: de frente, com boa luz, o rosto ocupando boa parte da foto.`) : null);
 }
 function atualizarPrompt() {
   const r = N.resumoCena(), t = $('#promptFinal');
@@ -416,6 +508,7 @@ function renderGer() {
     pers.length ? secao('Quem é cada boneco',
       pers.map((b) => [el('label', { class: 'pers' }, el('i', { style: { background: b.cor } }),
         el('input', { type: 'text', value: b.descricao || '', placeholder: b.nome + ': quem é, como está vestido', oninput: (e) => { const it = N.item(b.id); if (it) it.descricao = e.target.value; mudouCena(); }, onchange: () => N.commit() })),
+        b.biotipo !== 'crianca' || (b.refs && b.refs.length) ? blocoFotos(b) : null,
         el('p', { class: 'nota fora', id: 'fora-' + b.id })])) : null,
     elems.length ? secao('O que é cada elemento do cenário',
       elems.map((x) => [el('label', { class: 'pers' }, el('i', { style: { background: x.cor || '#8d8a84', borderRadius: '2px' } }),
@@ -462,8 +555,11 @@ async function gerar() {
   gerando = true; renderGer();
   estado('Enviando o quadro para o Magnific…', 'girando');
   try {
+    await prepararFolhas();
+    const referencias = referenciasDoQuadro(N.resumoCena()).imagens.filter(Boolean);
+    if (referencias.length) estado(`Enviando o quadro e as fotos de ${referencias.length === 1 ? 'uma pessoa' : referencias.length + ' pessoas'} para o Magnific…`, 'girando');
     const quadro = N.capturar(1536, 0.92, 'image/jpeg', E.ger.legivel !== false);
-    const item = await comAcesso(() => api.gerar({ modelo: g.modelo, prompt, imagem: quadro, proporcao: E.cam.proporcao, opcoes: { forca: g.forca, mystic: g.mystic, qualidade: g.qualidade, quantidade: g.quantidade, resolucao: g.resolucao } },
+    const item = await comAcesso(() => api.gerar({ modelo: g.modelo, prompt, imagem: quadro, referencias, proporcao: E.cam.proporcao, opcoes: { forca: g.forca, mystic: g.mystic, qualidade: g.qualidade, quantidade: g.quantidade, resolucao: g.resolucao } },
       (seg) => estado(`Gerando no Magnific… ${seg}s`, 'girando')));
     if (!historico.length) await carregarHistorico();
     if (!historico.some((h) => h.id === item.id)) historico.unshift(item);
@@ -563,8 +659,9 @@ function montarLote(ids, porPlano) {
       if (id !== 'atual' && !pl) continue;
       E.cam = pl ? { ...structuredClone(camOriginal), ...structuredClone(pl.cam) } : structuredClone(camOriginal);
       N.layout(); N.aplicarCamera();
-      const prompt = pl ? montarPrompt(N.resumoCena(), { texto: g.texto, estilo: g.estilo, modo: M.modo, tecnico: g.tecnico, legivel: g.legivel !== false }) : promptAtual();
-      const base = { modelo: g.modelo, prompt, imagem: N.capturar(1536, 0.92, 'image/jpeg', g.legivel !== false), proporcao: E.cam.proporcao };
+      const r = N.resumoCena(), R = referenciasDoQuadro(r);
+      const prompt = pl ? montarPrompt(r, { texto: g.texto, estilo: g.estilo, modo: M.modo, tecnico: g.tecnico, legivel: g.legivel !== false, refs: R.mapa }) : promptAtual(r);
+      const base = { modelo: g.modelo, prompt, imagem: N.capturar(1536, 0.92, 'image/jpeg', g.legivel !== false), referencias: R.imagens.filter(Boolean), proporcao: E.cam.proporcao };
       const nome = pl ? pl.nome : 'Enquadramento atual', mini = pl ? pl.mini : escolha.miniAtual;
       // o GPT Image devolve várias imagens num pedido só; nos outros modelos cada imagem é um pedido
       if (M.id === 'gpt2') itens.push({ nome, mini, imagens: porPlano, estado: 'fila', dados: { ...base, rotulo: nome, opcoes: { ...opcoes, quantidade: porPlano } } });
@@ -589,6 +686,7 @@ async function comecarLote() {
   if (!ids.length) return;
   try { if (!(await liberarLote())) return; }
   catch (e) { const t = $('#loteTotal'); if (t) { t.className = 'erro'; t.textContent = e.message; } return; }
+  try { await prepararFolhas(); } catch (e) { const t = $('#loteTotal'); if (t) { t.className = 'erro'; t.textContent = e.message; } return; }
   lote = { itens: montarLote(ids, escolha.porPlano), rodando: false, parar: false, aviso: '' };
   renderLote();
   rodarLote();

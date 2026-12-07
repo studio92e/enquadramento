@@ -21,24 +21,36 @@ export const MODELOS = [
 const lista = (itens) => itens.filter(Boolean).join(' ');
 
 // r = resumo da cena (ver resumoCena em main.js)
-export function montarPrompt(r, { texto, estilo, modo, tecnico, legivel }) {
+// refs = { idDoBoneco: { n, nome } }: personagem com folha de fotos anexada como imagem n (a 1 é o quadro)
+export function montarPrompt(r, { texto, estilo, modo, tecnico, legivel, refs = {} }) {
   const est = ESTILOS.find((e) => e.id === estilo);
   const partes = [];
   const cena = (texto || '').trim();
+  const pers = r.personagens.filter((p) => p.noQuadro);
+  const comRef = modo === 'edicao' ? pers.filter((p) => refs[p.id]) : [];
 
   if (modo === 'edicao') {
     partes.push('Turn the attached 3D previs frame into a finished film still. Treat it as the exact blocking and camera reference: keep the same camera position, angle, lens perspective and framing, and keep every figure and object in the same place, at the same scale and in the same pose. Replace the plain colored mannequins and gray proxy shapes with fully rendered people, wardrobe, props and set. No mannequins, no flat untextured shapes, no grid lines, no text or labels in the final image. The reference image has priority: if any text below disagrees with what the image shows (sizes, positions, poses, how each figure is cropped), follow the image. Each person must keep exactly the orientation toward the camera that their mannequin has (facing it, in profile, or with the back to it): never turn someone to face the camera if the mannequin is seen from the side or from behind, and never reveal a face or a head that is hidden or cut off in the reference. On each mannequin the lighter chest panel and the nose mark the front; the dark stripe down the spine and the dark cap on the back of the head mark the back.'
       + (legivel ? ' The reference frame was rendered with lifted shadows so every shape stays readable; light the final image as described under Lighting, not flat like the reference.' : ''));
   }
+  if (comRef.length) {
+    partes.push(`Image 1 is the previs frame. ${comRef.length > 1 ? 'The other attached images are photo sheets' : 'Image 2 is a photo sheet'} of the real people who play the characters: `
+      + comRef.map((p) => `image ${refs[p.id].n} shows ${refs[p.id].nome}`).join('; ')
+      + '. Use each sheet only for that person\'s identity: face, facial features, hair, skin tone, age and build. Do not copy the clothing, pose, framing, light or background of the photos, and never paste the photos, the sheet or its name label into the final image. Composition, pose and framing come only from image 1.');
+  }
   if (cena) partes.push(`Scene: ${cena}`);
 
-  const pers = r.personagens.filter((p) => p.noQuadro);
   if (pers.length) {
     const linhas = pers.map((p) => {
       const quem = p.descricao ? p.descricao : 'a person fitting the scene';
       const como = [p.escala, p.virado, p.olha, p.pose].filter(Boolean).join('; ');
+      const ref = refs[p.id] && modo === 'edicao'
+        ? (p.costas
+          ? `; this is ${refs[p.id].nome} from reference image ${refs[p.id].n}: match the hair and build, and keep the face hidden as the frame shows`
+          : `; this is ${refs[p.id].nome}, and the face must be clearly recognizable as the person in reference image ${refs[p.id].n}`)
+        : '';
       return modo === 'edicao'
-        ? `the ${p.cor} mannequin (${p.posicao} of frame, ${como}) is ${quem}`
+        ? `the ${p.cor} mannequin (${p.posicao} of frame, ${como}) is ${quem}${ref}`
         : `${quem}, on the ${p.posicao} of frame, ${como}`;
     });
     partes.push((modo === 'edicao' ? 'Characters: ' : 'Characters: ') + linhas.join('; ') + '.');

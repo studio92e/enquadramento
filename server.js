@@ -48,13 +48,14 @@ const um = (v, lista, padrao) => (lista.includes(v) ? v : padrao);
 const MODELOS = {
   gemini: {
     caminho: '/v1/ai/gemini-2-5-flash-image-preview',
-    corpo: (p) => ({ prompt: p.prompt, reference_images: [p.b64] }),
+    // o quadro vai primeiro; depois, uma folha de fotos por pessoa em quadro (o prompt cita cada uma pelo número)
+    corpo: (p) => ({ prompt: p.prompt, reference_images: [p.b64, ...(p.refs || [])] }),
   },
   gpt2: {
     caminho: '/v1/ai/text-to-image/gpt-image-2-edit',
     corpo: (p) => ({
       prompt: p.prompt,
-      reference_images: [p.b64],
+      reference_images: [p.b64, ...(p.refs || [])],
       aspect_ratio: maisProxima(PROP_GPT, p.proporcao),
       resolution: um(p.opcoes.resolucao, ['1k', '2k', '4k'], '1k'),
       quality: um(p.opcoes.qualidade, ['low', 'medium', 'high'], 'medium'),
@@ -161,7 +162,7 @@ async function api(req, res, url) {
   }
 
   if (rota === '/api/gerar' && req.method === 'POST') {
-    const { modelo, prompt, imagem, proporcao, opcoes, rotulo } = await lerCorpo(req);
+    const { modelo, prompt, imagem, referencias, proporcao, opcoes, rotulo } = await lerCorpo(req);
     const M = MODELOS[modelo];
     if (!M) return json(res, 400, { erro: 'Modelo desconhecido.' });
     if (!prompt || !String(prompt).trim()) return json(res, 400, { erro: 'Escreva o prompt da cena.' });
@@ -169,13 +170,22 @@ async function api(req, res, url) {
     if (!m) return json(res, 400, { erro: 'Quadro de referência ausente.' });
     if (!lerChave()) return json(res, 428, { erro: 'Chave da API do Magnific não configurada.', codigo: 'sem_chave' });
     const id = carimbo() + '-' + Math.random().toString(36).slice(2, 6);
+    // fotos dos personagens: uma folha por pessoa em quadro, no máximo três; o Mystic não usa
+    const folhas = (Array.isArray(referencias) ? referencias : []).slice(0, 3).map((x) => /^data:image\/(png|jpeg);base64,(.+)$/.exec(x || '')).filter(Boolean);
+    if (Array.isArray(referencias) && folhas.length !== Math.min(referencias.length, 3)) return json(res, 400, { erro: 'Uma das fotos de referência veio num formato inesperado.' });
     const ref = `${id}-quadro.${m[1] === 'jpeg' ? 'jpg' : 'png'}`;
     fs.writeFileSync(path.join(GER, ref), Buffer.from(m[2], 'base64'));
-    const r = await magnific(M.caminho, { metodo: 'POST', corpo: M.corpo({ prompt: String(prompt), b64: m[2], proporcao: Number(proporcao) || 16 / 9, opcoes: opcoes || {} }) });
+    const fotos = folhas.map((f, i) => {
+      const nome = `${id}-pessoas-${i + 1}.${f[1] === 'jpeg' ? 'jpg' : 'png'}`;
+      fs.writeFileSync(path.join(GER, nome), Buffer.from(f[2], 'base64'));
+      return '/geracoes/' + nome;
+    });
+    const refs = modelo === 'mystic' ? [] : folhas.map((f) => f[2]);
+    const r = await magnific(M.caminho, { metodo: 'POST', corpo: M.corpo({ prompt: String(prompt), b64: m[2], refs, proporcao: Number(proporcao) || 16 / 9, opcoes: opcoes || {} }) });
     const tarefa = r?.data?.task_id;
     if (!tarefa) return json(res, 502, { erro: 'O Magnific não devolveu o número da tarefa.' });
     // rotulo: nome do plano, quando o pedido vem do lote; aparece junto da imagem na galeria
-    tarefas.set(id, { modelo, tarefa, prompt: String(prompt), ref: '/geracoes/' + ref, quando: new Date().toISOString(), rotulo: typeof rotulo === 'string' ? rotulo.trim().slice(0, 80) : '' });
+    tarefas.set(id, { modelo, tarefa, prompt: String(prompt), ref: '/geracoes/' + ref, fotos: refs.length ? fotos : [], quando: new Date().toISOString(), rotulo: typeof rotulo === 'string' ? rotulo.trim().slice(0, 80) : '' });
     return json(res, 200, { id });
   }
 
@@ -199,6 +209,7 @@ async function api(req, res, url) {
       for (let i = 0; i < urls.length; i++) imagens.push(await baixar(urls[i], `${id}-${i + 1}`));
       const item = { id, quando: t.quando, modelo: t.modelo, prompt: t.prompt, quadro: t.ref, imagens };
       if (t.rotulo) item.rotulo = t.rotulo;
+      if (t.fotos && t.fotos.length) item.fotos = t.fotos;
       const h = lerHist(); h.unshift(item); gravarHist(h);
       t.pronto = { status: 'COMPLETED', item };
       return json(res, 200, t.pronto);

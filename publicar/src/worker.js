@@ -16,10 +16,11 @@ const lim = (v, a, b, padrao) => { v = Number(v); return Number.isFinite(v) ? Ma
 const um = (v, lista, padrao) => (lista.includes(v) ? v : padrao);
 
 const MODELOS = {
-  gemini: { caminho: '/v1/ai/gemini-2-5-flash-image-preview', corpo: (p) => ({ prompt: p.prompt, reference_images: [p.b64] }) },
+  // o quadro vai primeiro; depois, uma folha de fotos por pessoa em quadro (o prompt cita cada uma pelo número)
+  gemini: { caminho: '/v1/ai/gemini-2-5-flash-image-preview', corpo: (p) => ({ prompt: p.prompt, reference_images: [p.b64, ...(p.refs || [])] }) },
   gpt2: {
     caminho: '/v1/ai/text-to-image/gpt-image-2-edit',
-    corpo: (p) => ({ prompt: p.prompt, reference_images: [p.b64], aspect_ratio: maisProxima(PROP_GPT, p.proporcao), resolution: um(p.opcoes.resolucao, ['1k', '2k', '4k'], '1k'), quality: um(p.opcoes.qualidade, ['low', 'medium', 'high'], 'medium'), num_images: lim(p.opcoes.quantidade, 1, 4, 1), output_format: 'png' }),
+    corpo: (p) => ({ prompt: p.prompt, reference_images: [p.b64, ...(p.refs || [])], aspect_ratio: maisProxima(PROP_GPT, p.proporcao), resolution: um(p.opcoes.resolucao, ['1k', '2k', '4k'], '1k'), quality: um(p.opcoes.qualidade, ['low', 'medium', 'high'], 'medium'), num_images: lim(p.opcoes.quantidade, 1, 4, 1), output_format: 'png' }),
   },
   mystic: {
     caminho: '/v1/ai/mystic',
@@ -85,14 +86,16 @@ async function api(req, env, url) {
 
   if (rota === '/api/gerar' && metodo === 'POST') {
     exigirAcesso(req, env);
-    const { modelo, prompt, imagem, proporcao, opcoes, rotulo } = await req.json();
+    const { modelo, prompt, imagem, referencias, proporcao, opcoes, rotulo } = await req.json();
     const M = MODELOS[modelo];
     if (!M) return json(400, { erro: 'Modelo desconhecido.' });
     if (!prompt || !String(prompt).trim()) return json(400, { erro: 'Escreva o prompt da cena.' });
     const m = /^data:image\/(png|jpeg);base64,(.+)$/.exec(imagem || '');
     if (!m) return json(400, { erro: 'Quadro de referência ausente.' });
     if (m[2].length > 12e6) return json(413, { erro: 'Quadro de referência grande demais.' });
-    const r = await magnific(env, M.caminho, { metodo: 'POST', corpo: M.corpo({ prompt: String(prompt).slice(0, 12000), b64: m[2], proporcao: Number(proporcao) || 16 / 9, opcoes: opcoes || {} }) });
+    const folhas = (Array.isArray(referencias) ? referencias : []).slice(0, 3).map((x) => /^data:image\/(png|jpeg);base64,(.+)$/.exec(x || '')).filter((f) => f && f[2].length <= 8e6);
+    const refs = modelo === 'mystic' ? [] : folhas.map((f) => f[2]);
+    const r = await magnific(env, M.caminho, { metodo: 'POST', corpo: M.corpo({ prompt: String(prompt).slice(0, 12000), b64: m[2], refs, proporcao: Number(proporcao) || 16 / 9, opcoes: opcoes || {} }) });
     const tarefa = r && r.data && r.data.task_id;
     if (!tarefa) return json(502, { erro: 'O Magnific não devolveu o número da tarefa.' });
     const id = carimbo() + '-' + aleatorio(8);
